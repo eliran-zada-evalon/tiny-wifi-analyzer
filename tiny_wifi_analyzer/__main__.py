@@ -204,6 +204,12 @@ def setup_client(window):
 
 
 def startup(window):
+    # Request location permission now that NSApplication's run loop is running.
+    # This must happen here (not in main()) so macOS can show the system prompt.
+    os_version = AppKit.NSAppKitVersionNumber
+    if os_version > AppKit.NSAppKitVersionNumber13_1:
+        request_location_permission_async()
+
     # configure and start background scanner (fixed interval)
     interval_ms = 3000
     global scanner_thread
@@ -225,20 +231,18 @@ def on_closing():
 class LocationManagerDelegate(AppKit.NSObject):
     def locationManagerDidChangeAuthorization_(self, manager):
         status = manager.authorizationStatus()
-        if status in [
-            CoreLocation.kCLAuthorizationStatusDenied,
-            CoreLocation.kCLAuthorizationStatusNotDetermined,
-        ]:
+        if status == CoreLocation.kCLAuthorizationStatusDenied:
             self.show_dialog()
 
     def show_dialog(self):
         alert = AppKit.NSAlert.alloc().init()
-        alert.setMessageText_("Location Services are disabled")
+        alert.setMessageText_("Location permission required")
         alert.setInformativeText_(
-            "On macOS 14 Sonoma and Later, Location Services permission is required to get Wi-Fi SSIDs.\n"
-            + "Please enable Location Services in System Preferences > Security & Privacy > Privacy > Location Services."
+            "On macOS 14 Sonoma and later, Location permission is required to read Wi-Fi SSIDs.\n\n"
+            "Please open System Settings → Privacy & Security → Location Services "
+            "and enable access for this app (Python / Terminal)."
         )
-        alert.addButtonWithTitle_("Open Preferences")
+        alert.addButtonWithTitle_("Open Privacy Settings")
         alert.addButtonWithTitle_("Ignore")
         alert.addButtonWithTitle_("Quit")
         response = alert.runModal()
@@ -267,29 +271,64 @@ class Api:
         return {"paused": scanner_pause_event.is_set()}
 
 
-def request_location_permission():
-    location_manager = CoreLocation.CLLocationManager.alloc().init().retain()
-    delegate = LocationManagerDelegate.alloc().init().retain()
-    location_manager.setDelegate_(delegate)
-    # location_manager.delegate()
-    # location_manager.startUpdatingLocation()
-    location_manager.requestWhenInUseAuthorization()
-    for i in range(100):
-        status = location_manager.authorizationStatus()
-        if not status == 0:
-            break
-        sleep(0.01)
+_location_manager = None  # held alive for the process lifetime
+_location_delegate = None
+
+
+class _MainThreadRunner(AppKit.NSObject):
+    """Trampoline that lets a background thread dispatch a call onto the main thread."""
+
+    _target = None
+
+    def run_(self, _):
+        if self._target:
+            self._target()
+
+
+def _request_location_on_main_thread():
+    """Must be called on the main thread (NSApplication run loop already running)."""
+    global _location_manager, _location_delegate
+
+    _location_manager = CoreLocation.CLLocationManager.alloc().init().retain()
+    current_status = _location_manager.authorizationStatus()
+    logger.debug("location auth status: %s", current_status)
+
+    _location_delegate = LocationManagerDelegate.alloc().init().retain()
+    _location_manager.setDelegate_(_location_delegate)
+
+    if current_status in [
+        CoreLocation.kCLAuthorizationStatusAuthorizedAlways,
+        CoreLocation.kCLAuthorizationStatusAuthorizedWhenInUse,
+    ]:
+        return
+
+    if current_status == CoreLocation.kCLAuthorizationStatusDenied:
+        _location_delegate.show_dialog()
+        return
+
+    # NotDetermined — ask for permission. NSApplication's run loop is already
+    # running at this point so macOS will deliver the system prompt and call
+    # the delegate automatically; no manual run loop spinning needed.
+    _location_manager.requestWhenInUseAuthorization()
+    _location_manager.startUpdatingLocation()
+
+
+def request_location_permission_async():
+    """Schedule the location permission request on the main thread.
+
+    Called from the background startup thread after webview (NSApplication)
+    has started. CLLocationManager requires the main run loop to be running
+    before it can show the system permission dialog or fire delegate callbacks.
+    """
+    runner = _MainThreadRunner.alloc().init()
+    runner._target = _request_location_on_main_thread
+    runner.performSelectorOnMainThread_withObject_waitUntilDone_(
+        "run:", None, False
+    )
 
 
 def main():
-    # Default logging level
-    logging.basicConfig(level=logging.WARNING)
-
-    # NOTE: Sonoma (macOS 11) and later requires location permission to read Wi-Fi SSIDs.
-    os_version = AppKit.NSAppKitVersionNumber
-    # print(os_version, AppKit.NSAppKitVersionNumber13_1)
-    if os_version > AppKit.NSAppKitVersionNumber13_1:
-        request_location_permission()
+    logging.basicConfig(level=logging.DEBUG)
 
     # Bring the app to the foreground
     AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
